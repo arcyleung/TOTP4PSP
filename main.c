@@ -37,8 +37,8 @@ struct OTPKey {
     char *algorithm;
     uint8_t digits;
     uint8_t period;
-    uint8_t *secret;   /* raw key bytes after base32 decode (may contain NUL) */
-    size_t secret_len; /* exact length — never strlen() on secret */
+    uint8_t *secret;   /* raw key bytes, may contain NUL */
+    size_t secret_len;
     struct OTPKey *next;
 };
 
@@ -147,7 +147,7 @@ readOTPFile(const char *filePath)
                 strcpy((*cur)->issuer, iss);
         }
 
-        /* Base32 secret → raw key bytes via shipped decoder contract. */
+        /* Decode base32 secret to raw key bytes. */
         {
             size_t sec_chars = strlen(sec);
             uint32_t decodedSize = (uint32_t)((sec_chars + 1) * 8 + 4) / 5;
@@ -158,7 +158,7 @@ readOTPFile(const char *filePath)
                 totp_decode_secret_b32(sec, (*cur)->secret, (int)decodedSize,
                                        &secret_len) != 0 ||
                 secret_len == 0) {
-                /* MF-2: never surface empty/invalid secrets as live codes. */
+                /* Skip keys with an empty or invalid secret. */
                 free((*cur)->secret);
                 free((*cur)->name);
                 free((*cur)->algorithm);
@@ -219,7 +219,8 @@ main(int argc, char **argv)
 
     while (isRunning()) {
         float y = 20;
-        time_t now;
+        /* sceKernelLibcTime only writes 32 bits; time_t is 64-bit in newer toolchains */
+        time_t now = 0;
         int curpos = 0;
         int shown = 0;
 

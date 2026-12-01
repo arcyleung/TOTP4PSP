@@ -1,10 +1,5 @@
 /*
- * Host-side TOTP regression tests for TOTP4PSP.
- *
- * Reproduces the pre-fix bug in calcToken (strlen + forced key length 21)
- * and verifies the fixed path against RFC 6238 / common authenticator keys.
- *
- * Build/run: make host-test
+ * Host-side TOTP tests. Build/run: make host-test
  */
 #include <stdio.h>
 #include <string.h>
@@ -31,23 +26,15 @@ static int g_passed = 0;
 } while (0)
 
 /*
- * Historical buggy key-length logic from main.c (pre-fix):
- *   - treated secret as a C string (strlen)
- *   - forced length to at least 21 for "short" secrets
- *   - always passed length = strlen+1 (or 21), reading past valid bytes
- *
- * HMAC-SHA1 zero-pads keys to the 64-byte block, so a trailing NUL alone
- * does not change the digest. The damage is:
- *   (1) secrets with embedded 0x00 are truncated by strlen
- *   (2) secrets with strlen < 20 use key length 21, incorporating heap garbage
- *       after the real secret into the HMAC key
+ * The old key-length logic: strlen() on the binary secret, forced to 21 for
+ * short secrets. Secrets with an embedded 0x00 get truncated, and short
+ * secrets pull whatever follows them in memory into the HMAC key.
  */
 static uint32_t
-buggy_calc_hotp(const uint8_t *secret, size_t alloc_cap, uint64_t counter)
+buggy_calc_hotp(const uint8_t *secret, uint64_t counter)
 {
     uint8_t text[8];
     int i;
-    /* Intentionally wrong: C-string length of binary key */
     size_t slen = strlen((const char *)secret);
     size_t bufLen;
     uint8_t output[64];
@@ -55,10 +42,8 @@ buggy_calc_hotp(const uint8_t *secret, size_t alloc_cap, uint64_t counter)
     int offset;
     uint32_t bin_code;
 
-    (void)alloc_cap;
-
     if (slen < 20) {
-        bufLen = 20 + 1; /* 21 — reads past real secret */
+        bufLen = 20 + 1;
     } else {
         bufLen = slen + 1;
     }
@@ -68,8 +53,6 @@ buggy_calc_hotp(const uint8_t *secret, size_t alloc_cap, uint64_t counter)
         counter >>= 8;
     }
 
-    outLen = bufLen; /* historical: reused bufLen as in/out size wrongly-ish */
-    /* Real historical call passed key length = bufLen (21 or strlen+1) */
     outLen = 20;
     hmac_sha1(secret, bufLen, text, 8, output, &outLen);
 
@@ -125,10 +108,7 @@ test_base32_roundtrip_rfc_secret(void)
 static void
 test_short_secret_with_heap_garbage(void)
 {
-    /*
-     * Common Google-Authenticator style key: 10 raw bytes (16 base32 chars).
-     * Example secret JBSWY3DPEHPK3PXP -> "Hello!" + 0xDEADBEEF
-     */
+    /* 10-byte key (16 base32 chars): "Hello!" + 0xDEADBEEF */
     const char *b32 = "JBSWY3DPEHPK3PXP";
     uint8_t buf[32];
     int n;
@@ -141,45 +121,37 @@ test_short_secret_with_heap_garbage(void)
 
     good = mod_hotp(calc_hotp(buf, (size_t)n, counter), 6);
 
-    /*
-     * If the 11 bytes after the secret happen to be zero (lucky malloc, or
-     * memset), buggy length-21 key still matches — HMAC key zero-pad identity.
-     */
+    /* Zero bytes after the key don't change HMAC, so the old code got lucky. */
     {
         uint8_t lucky[32];
         memset(lucky, 0, sizeof(lucky));
         memcpy(lucky, buf, (size_t)n);
-        bad_zero_pad = mod_hotp(buggy_calc_hotp(lucky, sizeof(lucky), counter), 6);
+        bad_zero_pad = mod_hotp(buggy_calc_hotp(lucky, counter), 6);
         EXPECT_EQ_U32("buggy+zero-pad accidentally OK for short key",
                       bad_zero_pad, good);
     }
 
-    /*
-     * Realistic PSP heap: non-zero junk after the decoded secret.
-     * Pre-fix code forced key length 21 and mixed junk into HMAC key.
-     */
+    /* Non-zero bytes after the key (uninitialized heap) break the old code. */
     {
         uint8_t unlucky[32];
         size_t i;
         memset(unlucky, 0, sizeof(unlucky));
         memcpy(unlucky, buf, (size_t)n);
-        /* Simulate uninitialized heap after the NUL written by base32_decode */
         for (i = (size_t)n + 1; i < 21; i++) {
             unlucky[i] = (uint8_t)(0xA5 ^ (i * 17));
         }
-        bad_garbage = mod_hotp(buggy_calc_hotp(unlucky, sizeof(unlucky), counter), 6);
+        bad_garbage = mod_hotp(buggy_calc_hotp(unlucky, counter), 6);
         if (bad_garbage == good) {
             fprintf(stderr,
                     "FAIL: expected short-key+garbage to differ from correct "
                     "(got both %06u)\n", good);
             g_failed++;
         } else {
-            printf("PASS: short-key+garbage differs (good=%06u bad=%06u) "
-                   "— reproduces pre-fix bug\n", good, bad_garbage);
+            printf("PASS: short-key+garbage differs (good=%06u bad=%06u)\n",
+                   good, bad_garbage);
             g_passed++;
         }
 
-        /* Fixed path ignores bytes past secret_len */
         EXPECT_EQ_U32("fixed path ignores garbage after secret",
                       mod_hotp(calc_hotp(unlucky, (size_t)n, counter), 6), good);
     }
@@ -188,7 +160,6 @@ test_short_secret_with_heap_garbage(void)
 static void
 test_embedded_nul_in_secret(void)
 {
-    /* Binary secret with an interior 0x00 — illegal as a C string. */
     uint8_t secret[] = {
         'a', 'b', 'c', 0x00, 'd', 'e', 'f', 'g',
         'h', 'i', 'j', 'k', 'l', 'm', 'n', 'o'
@@ -196,7 +167,7 @@ test_embedded_nul_in_secret(void)
     size_t full_len = sizeof(secret);
     uint64_t counter = 42;
     uint32_t good = mod_hotp(calc_hotp(secret, full_len, counter), 6);
-    uint32_t truncated = mod_hotp(calc_hotp(secret, 3, counter), 6); /* strlen stops at 3 */
+    uint32_t truncated = mod_hotp(calc_hotp(secret, 3, counter), 6);
     uint32_t buggy;
 
     if (good == truncated) {
@@ -208,8 +179,7 @@ test_embedded_nul_in_secret(void)
         g_passed++;
     }
 
-    buggy = mod_hotp(buggy_calc_hotp(secret, full_len, counter), 6);
-    /* Buggy uses strlen=3 then forces length 21 with rest of buffer */
+    buggy = mod_hotp(buggy_calc_hotp(secret, counter), 6);
     if (buggy == good) {
         fprintf(stderr, "FAIL: buggy path should not match full embedded-NUL key\n");
         g_failed++;
@@ -219,10 +189,9 @@ test_embedded_nul_in_secret(void)
         g_passed++;
     }
 
-    /* Stability: second call with full length matches first (shipped path). */
-    EXPECT_EQ_U32("calc_totp full length stable",
+    EXPECT_EQ_U32("calc_totp full length",
                   calc_totp(secret, full_len, counter, 6), good);
-    EXPECT_EQ_U32("calc_totp rejects strlen-truncation as different",
+    EXPECT_EQ_U32("calc_totp truncated length",
                   calc_totp(secret, 3, counter, 6), truncated);
 }
 
@@ -235,7 +204,7 @@ test_digits_clamp(void)
 
     EXPECT_EQ_U32("digits 6 counter=1", six, 287082u);
     EXPECT_EQ_U32("digits 8 counter=1", eight, 94287082u);
-    /* Out-of-range must clamp to 6, not smash or mod-overflow. */
+    /* Out-of-range digits clamp to 6. */
     EXPECT_EQ_U32("digits 99 clamps to 6-digit code",
                   calc_totp(sec, 20, 1, 99), six);
     EXPECT_EQ_U32("digits 0 clamps to 6-digit code",
@@ -249,10 +218,6 @@ test_digits_clamp(void)
 static void
 test_secret_len_decode_contract(void)
 {
-    /*
-     * Shipped contract used by main.c: totp_decode_secret_b32 → secret_len →
-     * calc_totp(secret, secret_len, ...). Must ignore trailing garbage.
-     */
     const char *b32 = "JBSWY3DPEHPK3PXP";
     uint8_t buf[64];
     size_t secret_len = 0;
@@ -268,7 +233,6 @@ test_secret_len_decode_contract(void)
     }
     EXPECT_EQ_U32("decode contract length 10", (uint32_t)secret_len, 10u);
 
-    /* Paint beyond secret_len; correct code must ignore it. */
     for (i = secret_len; i < sizeof(buf); i++)
         buf[i] = (uint8_t)(0x5A ^ (unsigned)i);
 
@@ -285,7 +249,6 @@ test_secret_len_decode_contract(void)
                   with_garbage, clean);
     EXPECT_EQ_U32("JBSWY3DPEHPK3PXP counter=1 is 996554", clean, 996554u);
 
-    /* Invalid base32 must fail (main skips such keys). */
     {
         size_t bad_len = 99;
         int rc = totp_decode_secret_b32("!!!!not-base32!!!!", buf, (int)sizeof(buf),
@@ -304,13 +267,10 @@ test_secret_len_decode_contract(void)
 static void
 test_rfc_secret_unaffected_by_plus_one_nul(void)
 {
-    /*
-     * 20-byte ASCII seed: strlen==20, buggy used length 21 including trailing NUL.
-     * HMAC block zero-pad makes that identical — explains why RFC sample "worked".
-     */
-    const uint8_t sec[21] = "12345678901234567890"; /* 20 chars + implicit need room */
+    /* A trailing NUL doesn't change HMAC, which is why 20-byte secrets worked. */
+    const uint8_t sec[21] = "12345678901234567890";
     uint32_t a = mod_hotp(calc_hotp(sec, 20, 1), 6);
-    uint32_t b = mod_hotp(calc_hotp(sec, 21, 1), 6); /* includes trailing NUL byte value 0 */
+    uint32_t b = mod_hotp(calc_hotp(sec, 21, 1), 6);
     EXPECT_EQ_U32("20-byte key same as 21 with trailing NUL (HMAC pad)", a, b);
     EXPECT_EQ_U32("RFC seed counter=1 is 287082", a, 287082u);
 }
@@ -318,7 +278,6 @@ test_rfc_secret_unaffected_by_plus_one_nul(void)
 static void
 test_hmac_sha1_rfc2202_case1(void)
 {
-    /* RFC 2202 test case 1 */
     uint8_t key[20];
     const uint8_t data[8] = "Hi There";
     uint8_t out[20];
@@ -340,10 +299,10 @@ test_hmac_sha1_rfc2202_case1(void)
         }
     }
     if (ok) {
-        printf("PASS: HMAC-SHA1 RFC2202 case 1 (crypto lib OK)\n");
+        printf("PASS: HMAC-SHA1 RFC2202 case 1\n");
         g_passed++;
     } else {
-        fprintf(stderr, "FAIL: HMAC-SHA1 RFC2202 case 1 — library broken\n");
+        fprintf(stderr, "FAIL: HMAC-SHA1 RFC2202 case 1\n");
         g_failed++;
     }
 }

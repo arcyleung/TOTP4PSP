@@ -25,10 +25,8 @@ uint32_t calc_totp(const uint8_t *secret, size_t secret_len, uint64_t counter,
                    int digits);
 
 /*
- * Decode a base32 secret the same way the app must: binary length from
- * base32_decode return value (never strlen on decoded bytes).
- * Returns 0 on success and sets *out_len; -1 on decode/buffer error
- * (*out_len = 0).
+ * Decode a base32 secret into raw key bytes.
+ * Returns 0 and sets *out_len on success; -1 on error (*out_len = 0).
  */
 int totp_decode_secret_b32(const char *b32, uint8_t *out, int out_cap,
                            size_t *out_len);

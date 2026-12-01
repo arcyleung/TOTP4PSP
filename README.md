@@ -56,15 +56,11 @@ Prerequisites: a working installation of the [pspdev](https://github.com/pspdev/
 
 ### Host unit tests (no PSP SDK)
 
-RFC 6238 / HMAC regression tests for the TOTP core (recommended after any crypto change):
+RFC 6238 / HMAC tests for the TOTP core:
 
 ```
 make host-test
 ```
-
-These tests also document a historical bug: secrets were treated as C strings and short keys
-forced a 21-byte HMAC key length, so many real authenticator secrets (often 10–16 bytes after
-base32 decode) mixed uninitialized heap into the key and produced wrong codes.
 
 ## Credits
 BenHur for [intraFont](https://github.com/PSP-Archive/intraFont)  
